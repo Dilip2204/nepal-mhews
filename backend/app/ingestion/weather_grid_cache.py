@@ -283,6 +283,25 @@ class GridCache:
         self._entries = self._read_disk()
         self._migrate_legacy()
 
+    def refresh(self) -> int:
+        """Adopt entries another process saved more recently. Read-only on disk.
+
+        The API and the orchestrator each hold a copy of this cache. Without this, the
+        API never saw tiers the orchestrator had just fetched, and spent quota fetching
+        them again.
+        """
+        disk = self._read_disk()
+        changed = 0
+        with self._lock:
+            for k, v in disk.items():
+                cur = self._entries.get(k)
+                if cur is None or float(v.get("fetched_utc", 0.0)) > float(cur.get("fetched_utc", 0.0)):
+                    self._entries[k] = v
+                    changed += 1
+        if changed:
+            self._migrate_legacy()
+        return changed
+
     def _migrate_legacy(self) -> None:
         """Relabel entries written by the earlier bootstrap, which carried no ``source``.
 

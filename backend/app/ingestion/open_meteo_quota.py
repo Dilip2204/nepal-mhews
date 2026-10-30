@@ -46,6 +46,7 @@ Rejected requests are not recorded as spent.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import threading
 import time
@@ -123,31 +124,52 @@ class QuotaLedger:
 
     # -- persistence ------------------------------------------------------
 
-    def load(self) -> None:
+    def _read_disk(self) -> Tuple[List[Tuple[float, float]], float, str]:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            log = raw.get("log") if isinstance(raw, dict) else None
-            if isinstance(log, list):
-                self._log = [(float(t), float(u)) for t, u in log]
-            self.blocked_until = float(raw.get("blocked_until", 0.0))
-            self.block_reason = str(raw.get("block_reason", ""))
+            log = [(float(t), float(u)) for t, u in (raw.get("log") or [])]
+            return log, float(raw.get("blocked_until", 0.0)), str(raw.get("block_reason", ""))
         except (OSError, ValueError, TypeError, AttributeError):
-            self._log, self.blocked_until, self.block_reason = [], 0.0, ""
+            return [], 0.0, ""
 
-    def save(self) -> None:
-        """Atomic write. A failure here must never fail a telemetry cycle."""
-        with self._lock:
-            self._prune(time.time())
-            payload = {"written_utc": time.time(), "log": self._log,
-                       "blocked_until": self.blocked_until,
-                       "block_reason": self.block_reason}
+    def load(self) -> None:
+        self._log, self.blocked_until, self.block_reason = self._read_disk()
+
+    def sync(self) -> None:
+        """Merge with the ledger on disk under an exclusive lock and write the union back.
+
+        The orchestrator and the API both spend from the same per-IP quota. Each loads
+        this file, so without a merge each saw only its own spending and each save erased
+        the other's - and a provider block hit by one was invisible to the other. The
+        union of both logs is kept (an identical (time, units) pair is one spend), and the
+        later block wins. A failure here must never fail a telemetry cycle.
+        """
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            tmp.replace(self.path)
+            with open(self.path.with_suffix(".lock"), "a+") as lockf:
+                fcntl.flock(lockf, fcntl.LOCK_EX)
+                try:
+                    disk_log, disk_block, disk_reason = self._read_disk()
+                    with self._lock:
+                        merged = set(self._log) | set(disk_log)
+                        self._log = sorted(merged)
+                        self._prune(time.time())
+                        if disk_block > self.blocked_until:
+                            self.blocked_until, self.block_reason = disk_block, disk_reason
+                        payload = {"written_utc": time.time(), "log": self._log,
+                                   "blocked_until": self.blocked_until,
+                                   "block_reason": self.block_reason}
+                    tmp = self.path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(payload), encoding="utf-8")
+                    tmp.replace(self.path)
+                finally:
+                    fcntl.flock(lockf, fcntl.LOCK_UN)
         except OSError:
             pass
+
+    def save(self) -> None:
+        """Kept for callers; saving IS merging, so it never erases another process's log."""
+        self.sync()
 
     # -- accounting -------------------------------------------------------
 

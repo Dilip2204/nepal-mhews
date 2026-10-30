@@ -385,3 +385,22 @@ def test_bootstrap_keeps_nulls_absent_and_labels_its_entries(tmp_path):
     assert e["fetched_utc"] == 5000.0
     # real zeros survive; NULLs stay absent instead of becoming 12.0 / 1013.2 / 50.0
     assert e["metrics"] == {"rain_72h_mm": 0.0, "temp_2m_c": -4.5, "wind_speed_kmh": 0.0}
+
+
+def test_refresh_adopts_what_another_process_fetched(tmp_path):
+    p = tmp_path / "wx.json"
+    orchestrator, api = GridCache(path=p), GridCache(path=p)
+    orchestrator.put("282:855:0.1|fast", {"v": "fresh"}, now=2000.0)
+    orchestrator.save()
+    assert api.get_fresh("282:855:0.1|fast", now=2001.0) is None
+    assert api.refresh() == 1
+    assert api.get_fresh("282:855:0.1|fast", now=2001.0) == {"v": "fresh"}
+
+
+def test_refresh_never_replaces_newer_data_with_older(tmp_path):
+    p = tmp_path / "wx.json"
+    a, b = GridCache(path=p), GridCache(path=p)
+    a.put("k|fast", {"v": "old"}, now=1000.0); a.save()
+    b.put("k|fast", {"v": "new"}, now=2000.0)
+    b.refresh()
+    assert b.get_fresh("k|fast", now=2001.0) == {"v": "new"}

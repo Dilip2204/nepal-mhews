@@ -190,3 +190,40 @@ def test_save_prunes_spending_older_than_a_day(tmp_path, monkeypatch):
     led.record(50, now=200_000.0)
     led.save()
     assert len(json.loads(p.read_text())["log"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# Several processes, one quota. The orchestrator and the API both spend from it.
+# ---------------------------------------------------------------------------
+
+
+def test_two_processes_see_each_others_spending(tmp_path, monkeypatch):
+    monkeypatch.setattr(q.time, "time", lambda: 5000.0)
+    p = tmp_path / "l.json"
+    orchestrator, api = q.QuotaLedger(path=p), q.QuotaLedger(path=p)
+    orchestrator.record(100, now=4990.0); orchestrator.sync()
+    api.record(50, now=4995.0); api.sync()
+    orchestrator.sync()
+    assert orchestrator.spent(86400.0, now=5000.0) == pytest.approx(150)
+    assert api.spent(86400.0, now=5000.0) == pytest.approx(150)
+
+
+def test_syncing_repeatedly_never_double_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(q.time, "time", lambda: 5000.0)
+    led = q.QuotaLedger(path=tmp_path / "l.json")
+    led.record(100, now=4990.0)
+    for _ in range(3):
+        led.sync()
+    assert led.spent(86400.0, now=5000.0) == pytest.approx(100)
+
+
+def test_a_block_hit_by_one_process_stops_the_other(tmp_path, monkeypatch):
+    monkeypatch.setattr(q.time, "time", lambda: 5000.0)
+    p = tmp_path / "l.json"
+    orchestrator, api = q.QuotaLedger(path=p), q.QuotaLedger(path=p)
+    orchestrator.note_rejection("Daily API request limit exceeded.", now=5000.0)
+    orchestrator.sync()
+    assert api.blocked_for(now=5000.0) == 0.0     # not yet synced
+    api.sync()
+    assert api.blocked_for(now=5000.0) > 0
+    assert "daily" in api.block_reason

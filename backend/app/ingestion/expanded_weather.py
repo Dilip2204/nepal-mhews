@@ -423,6 +423,10 @@ def fetch_batch_expanded_weather(
     # Step 2: work out the minimum set of (tier, cell) requests.
     cache = get_weather_cache()
     ledger = get_quota_ledger()
+    # Other processes (the API serves per-site requests through this same function)
+    # share the quota and the cache. See what they spent and fetched before planning.
+    cache.refresh()
+    ledger.sync()
     cell_of = [grid_key(s.latitude, s.longitude) for s in sites]
     cells = list(dict.fromkeys(cell_of))
 
@@ -485,6 +489,7 @@ def fetch_batch_expanded_weather(
             if http_err.code == 429:
                 reason = _rejection_reason(http_err)
                 ledger.note_rejection(reason)
+                ledger.sync()   # publish the block to the other processes at once
                 stop_reason = f"HTTP 429: {reason}"
                 break
             logger.warning("Open-Meteo %s batch of %d cells failed (HTTP %s); skipped",
@@ -496,6 +501,7 @@ def fetch_batch_expanded_weather(
             continue
 
         ledger.record(units)
+        ledger.sync()           # publish the spend before the next batch is judged
         responses = raw if isinstance(raw, list) else [raw]
         if len(responses) != len(batch):
             logger.warning("Open-Meteo %s batch returned %d payloads for %d cells; not cached",

@@ -174,3 +174,25 @@ def test_db_snapshot_entries_are_never_read_as_live_weather(env):
     assert len(env.fake.calls) == 2, "the snapshot must not count as a fresh fetch"
     # the fake payload has 0.5 mm in every hour -> 72 h = 36 mm, not 144 and not 144/72
     assert out["a"].rain_72h_mm == pytest.approx(36.0)
+
+
+def test_a_block_recorded_by_another_process_is_respected(env):
+    """The API must not send while the orchestrator's ledger records a provider block."""
+    other = q.QuotaLedger(path=env.ledger.path)
+    other.note_rejection("Daily API request limit exceeded.", now=NOW)
+    other.sync()
+    ew.fetch_batch_expanded_weather(_sites())
+    assert env.fake.calls == []
+
+
+def test_tiers_fetched_by_another_process_are_used_not_refetched(env):
+    """Fresh tiers saved by the orchestrator must stop the API spending quota on them."""
+    other = wgc.GridCache(path=env.cache.path)
+    for s in _sites():
+        cell = wgc.grid_key(s.latitude, s.longitude)
+        other.put(wgc.tier_key(cell, wgc.FAST), _fast_payload(), now=NOW)
+        other.put(wgc.tier_key(cell, wgc.SLOW), _slow_payload(), now=NOW)
+    other.save()
+    out = ew.fetch_batch_expanded_weather(_sites())
+    assert env.fake.calls == []
+    assert set(out) == {"a", "b", "c"}
