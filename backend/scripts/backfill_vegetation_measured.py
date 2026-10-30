@@ -19,7 +19,7 @@ Stage first, apply second - both caches are live:
   --points-stage FILE      sample every coordinate in real_site_features.json -> FILE
   --grid-stage DIR         sample every grid cell -> DIR/<corridor>.npz (copies)
   --apply-points FILE      merge a staged points file into real_site_features.json
-  --apply-grid DIR         replace the live corridor files with verified staged copies
+  --apply-grid DIR         write the staged vegetation columns into the live corridor files
 
 A value that cannot be measured is never invented. For sites it is simply not written
 (the existing MODELLED_PROXY stays, labelled as such). For cells, which the physics needs
@@ -34,7 +34,6 @@ import fcntl
 import glob
 import json
 import os
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -225,19 +224,31 @@ def _intersects(item, bb) -> bool:
     return not b or not (b[2] < bb[0] or b[0] > bb[2] or b[3] < bb[1] or b[1] > bb[3])
 
 
+#: What a grid stage measures. --apply-grid writes these columns and nothing else.
+GRID_VEG_COLUMNS = ("canopy_height_m", "baseline_ndvi", "canopy_cover_fraction", "ndvi_n_scenes",
+                    "canopy_provenance", "ndvi_provenance", "vegetation_provenance",
+                    *wc.CLASS_GROUPS, "vegetation_sources")
+
+
 def apply_grid(staged_dir: Path) -> int:
-    """Replace each live corridor file with its staged copy after checking it."""
+    """Write each staged corridor's vegetation columns into its live file.
+
+    Every other column comes from the live file as it stands at apply time. Copying the
+    staged file over the live one instead would put back whatever the grid held when the
+    stage began, undoing a fault-distance or NISAR update that landed in between.
+    """
     for f in sorted(glob.glob(str(staged_dir / "*.npz"))):
         cid = Path(f).stem
         live = GRID_DIR / f"{cid}.npz"
         with np.load(f, allow_pickle=True) as s, np.load(live, allow_pickle=True) as l:
-            assert set(l.files) <= set(s.files), f"{cid}: staged file lost columns"
-            # fault_distance_km is deliberately absent: item 3 recomputes it on the staged
-            # copies against the merged fault layer before they are applied.
             for k in ("lat", "lon", "elevation_m", "slope_deg"):
                 assert np.array_equal(s[k], l[k], equal_nan=True), f"{cid}: {k} changed"
+            missing = [k for k in GRID_VEG_COLUMNS if k not in s.files]
+            assert not missing, f"{cid}: staged file lacks {missing}"
+            cols = {k: l[k] for k in l.files}
+            cols.update({k: s[k] for k in GRID_VEG_COLUMNS})
         tmp = GRID_DIR / f".{cid}.apply.npz"
-        shutil.copy2(f, tmp)
+        np.savez_compressed(tmp, **cols)
         tmp.replace(live)
         log(f"applied {cid}")
     return 0

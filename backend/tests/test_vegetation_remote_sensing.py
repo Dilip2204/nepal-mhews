@@ -115,3 +115,64 @@ def test_the_ndvi_window_rolls_to_the_latest_completed_dry_season():
     assert vrs.dry_season_window(date(2027, 2, 10)) == ("2026-10-15T00:00:00Z", "2027-01-31T23:59:59Z")
     # mid-season: the current season is incomplete, so keep the previous complete one
     assert vrs.dry_season_window(date(2027, 1, 20)) == ("2025-10-15T00:00:00Z", "2026-01-31T23:59:59Z")
+
+
+# ---------------------------------------------------------------------------
+# Applying a grid stage
+# ---------------------------------------------------------------------------
+
+
+def _backfill_script():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "backfill_vegetation_measured.py"
+    spec = importlib.util.spec_from_file_location("backfill_vegetation_measured", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _corridor(fault_km, extra=None, veg=None, lat=(28.0, 28.1)):
+    cols = {"lat": np.array(lat), "lon": np.array([84.0, 84.1]),
+            "elevation_m": np.array([1500.0, 1600.0], dtype=np.float32),
+            "slope_deg": np.array([30.0, 35.0], dtype=np.float32),
+            "fault_distance_km": np.array(fault_km, dtype=np.float32)}
+    cols.update(extra or {})
+    cols.update(veg or {})
+    return cols
+
+
+def test_applying_a_grid_stage_moves_only_the_vegetation_columns(tmp_path, monkeypatch):
+    """A fault or NISAR update that lands between stage and apply must survive the apply.
+    Copying the staged file over the live one would have put the stage-time grid back."""
+    bvm = _backfill_script()
+    live_dir, stage_dir = tmp_path / "live", tmp_path / "stage"
+    live_dir.mkdir()
+    stage_dir.mkdir()
+    measured = {k: np.array([1.5, 2.5], dtype=np.float32) for k in bvm.GRID_VEG_COLUMNS}
+    np.savez_compressed(stage_dir / "c.npz", **_corridor([30.0, 31.0], veg=measured))
+    np.savez_compressed(live_dir / "c.npz", **_corridor(
+        [8.0, 9.0], extra={"nisar_creep_mm_month": np.array([4.0, 5.0])}))
+    monkeypatch.setattr(bvm, "GRID_DIR", live_dir)
+
+    bvm.apply_grid(stage_dir)
+
+    with np.load(live_dir / "c.npz", allow_pickle=True) as z:
+        np.testing.assert_array_equal(z["fault_distance_km"], [8.0, 9.0])
+        np.testing.assert_array_equal(z["nisar_creep_mm_month"], [4.0, 5.0])
+        for k in bvm.GRID_VEG_COLUMNS:
+            np.testing.assert_array_equal(z[k], [1.5, 2.5])
+
+
+def test_a_grid_stage_for_other_cells_is_refused(tmp_path, monkeypatch):
+    bvm = _backfill_script()
+    live_dir, stage_dir = tmp_path / "live", tmp_path / "stage"
+    live_dir.mkdir()
+    stage_dir.mkdir()
+    measured = {k: np.array([1.5, 2.5], dtype=np.float32) for k in bvm.GRID_VEG_COLUMNS}
+    np.savez_compressed(stage_dir / "c.npz", **_corridor([8.0, 9.0], veg=measured, lat=(28.0, 28.2)))
+    np.savez_compressed(live_dir / "c.npz", **_corridor([8.0, 9.0]))
+    monkeypatch.setattr(bvm, "GRID_DIR", live_dir)
+    with pytest.raises(AssertionError, match="lat changed"):
+        bvm.apply_grid(stage_dir)

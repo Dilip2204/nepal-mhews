@@ -48,6 +48,10 @@ backend/data/fault_sources/
 # Dated backups written by backfill scripts before they overwrite a CSV
 backend/data/processed/*.bak
 
+# Backups and staged copies written before a script overwrites live data: per-host,
+# tens of MB, and never source
+backend/data/backups/
+
 # Runtime state written by the weather fetcher and quota ledger (per-host, never committed)
 backend/data/weather_grid_cache.json
 backend/data/weather_grid_cache.json.tmp
