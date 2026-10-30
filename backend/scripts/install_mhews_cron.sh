@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Install the Himalayan-MHEWS unattended-operation crontab.
 #
-# Everything this system needs to survive 6 months without a human is driven from four
-# cron jobs plus a log rotation. Nothing here touches the running orchestrator.
+# Everything this system needs to survive 6 months without a human is driven from these
+# cron jobs, all in UTC. Nothing here touches the running orchestrator.
 #
-#   every 15 min   heartbeat_monitor.py      is the engine still producing cycles?
-#   Sun 01:30      backup_mhews_data.sh      verified snapshot of the irreplaceable state
-#   Sun 02:00      run_weekly_ai_audit.py    dual-model (Gemini + Claude) weekly audit
-#   Sun 03:15      logrotate                 cap backend/logs/ growth
-#   1st 04:30      db_maintenance.py         integrity + ANALYZE + compacted snapshot
+#   every 15 min   heartbeat_monitor.py             is the engine still producing cycles?
+#   Sun 01:30      backup_mhews_data.sh             verified snapshot of the irreplaceable state
+#   Sun 02:00      run_weekly_ai_audit.py           dual-model (Gemini + Claude) weekly audit
+#   Sun 03:15      logrotate                        cap backend/logs/ growth
+#   Sun 03:40      refresh_insar_baselines.py       Sentinel-1 InSAR networks: collect, extend, submit
+#   Sun 05:00      backfill_nisar_creep.py          NISAR L-band creep for every site, then the grid
+#   1st 04:30      db_maintenance.py                integrity + ANALYZE + compacted snapshot
+#   10 Feb 03:00   backfill_vegetation_measured.py  measured vegetation for every site, then the grid
 #
 # Idempotent: the entries live between marker comments, and re-running replaces that
 # block rather than appending duplicates. Lines outside the markers are left untouched.
@@ -47,7 +50,7 @@ log()  { printf '%s [cron-install] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; 
 err()  { printf '%s [cron-install] ERROR: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 warn() { printf '%s [cron-install] WARNING: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 
-usage() { sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
+usage() { sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -70,7 +73,9 @@ for required in \
   "${SCRIPTS_DIR}/heartbeat_monitor.py" \
   "${SCRIPTS_DIR}/db_maintenance.py" \
   "${SCRIPTS_DIR}/backup_mhews_data.sh" \
-  "${SCRIPTS_DIR}/run_weekly_ai_audit.py"
+  "${SCRIPTS_DIR}/run_weekly_ai_audit.py" \
+  "${SCRIPTS_DIR}/refresh_insar_baselines.py" \
+  "${SCRIPTS_DIR}/backfill_vegetation_measured.py"
 do
   if [ ! -e "${required}" ]; then
     err "missing: ${required}"
@@ -103,6 +108,18 @@ log "log directory: ${LOG_DIR}"
 
 LOGROTATE_BIN="$(command -v logrotate || echo /usr/sbin/logrotate)"
 
+# The NISAR scripts are optional. Without them the weekly refresh is left out, loudly,
+# rather than scheduled against files that are not there.
+if [ -e "${SCRIPTS_DIR}/backfill_nisar_creep.py" ] && [ -e "${SCRIPTS_DIR}/attach_grid_nisar_creep.py" ]; then
+  NISAR_ENTRY="0 5 * * 0 cd ${REPO_ROOT} && env ${CAPS} PYTHONPATH=backend ${PYTHON_BIN} backend/scripts/backfill_nisar_creep.py --force --workers 4 >> backend/logs/nisar_refresh_cron.log 2>&1"
+else
+  warn "backfill_nisar_creep.py or attach_grid_nisar_creep.py is missing: the weekly NISAR refresh is NOT scheduled"
+  NISAR_ENTRY="# Weekly NISAR refresh NOT scheduled: its scripts were missing when this block was built."
+fi
+
+VEG="env ${CAPS} PYTHONPATH=backend ${PYTHON_BIN} backend/scripts/backfill_vegetation_measured.py"
+VEG_LOG=">> backend/logs/vegetation_refresh_cron.log 2>&1"
+
 # ---------------------------------------------------------------------------
 # The managed block.
 # ---------------------------------------------------------------------------
@@ -134,9 +151,25 @@ CRON_TZ=UTC
 # Weekly log rotation. The -s state file is mandatory for a non-root logrotate.
 15 3 * * 0 cd ${REPO_ROOT} && ${LOGROTATE_BIN} -s ${LOGROTATE_STATE} ${LOGROTATE_CONF} >> backend/logs/logrotate_cron.log 2>&1
 
+# Weekly Sentinel-1 InSAR: collect finished HyP3 jobs, extend each site's network with
+# the newest acquisitions, and submit the pairs that are still missing.
+40 3 * * 0 cd ${REPO_ROOT} && env ${CAPS} PYTHONPATH=backend ${PYTHON_BIN} backend/scripts/refresh_insar_baselines.py --collect-networks --extend-networks --collect --submit >> backend/logs/insar_refresh_cron.log 2>&1
+
+# Weekly NISAR L-band creep. Granules are searched newest-first, so a re-measure picks up
+# new 12-day acquisitions; a site that fails keeps its last measurement. About 5 h for
+# every site, after which the script carries the values onto the grid itself. They reach
+# alerts through resolve_creep_input in app/ingestion/insar_timeseries.py.
+${NISAR_ENTRY}
+
 # Monthly database maintenance: integrity check, row census, ANALYZE, and a compacted
 # snapshot taken without locking the live engine (see db_maintenance.py docstring).
 30 4 1 * * cd ${REPO_ROOT} && env ${CAPS} PYTHONPATH=backend ${PYTHON_BIN} backend/scripts/db_maintenance.py --mode compact-copy --keep 2 >> backend/logs/db_maintenance_cron.log 2>&1
+
+# Annual measured vegetation (ESA WorldCover, Meta/WRI canopy height, Sentinel-2 NDVI),
+# once the post-monsoon dry season has closed on 31 Jan: sites, then the grid, each
+# staged before it is applied. The grid apply refuses a staged file whose cells differ
+# from the live grid, and writes only the vegetation columns.
+0 3 10 2 * cd ${REPO_ROOT} && ${VEG} --points-stage backend/data/backups/veg_points_stage.json ${VEG_LOG} && ${VEG} --apply-points backend/data/backups/veg_points_stage.json ${VEG_LOG} && ${VEG} --grid-stage backend/data/backups/veg_grid_stage ${VEG_LOG} && ${VEG} --apply-grid backend/data/backups/veg_grid_stage ${VEG_LOG}
 ${END_MARKER}
 BLOCK
 }
