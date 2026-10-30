@@ -1,4 +1,11 @@
-version: "3.9"
+# Hardened 2026-10-30. See deploy/postgis/CUTOVER.md before using this file.
+#   * Only `db` starts by default. `backend`, `frontend` and `redis` sit behind the
+#     `full-stack` profile, because the live API already owns port 8000 on this host and
+#     a bare `docker compose up -d` used to start a second one.
+#   * Every published port binds 127.0.0.1. This is a shared server: Postgres and Redis
+#     were previously reachable from the whole network.
+#   * There is no default password. Set POSTGRES_PASSWORD in a `.env` file next to this
+#     one (never committed); compose refuses to start without it.
 
 services:
   db:
@@ -7,15 +14,15 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-mhews}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mhews_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env next to docker-compose.yml}
       POSTGRES_DB: ${POSTGRES_DB:-nepal_mhews}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/home/postgres/pgdata/data
       - ./backend/sql/init-timescaledb.sql:/docker-entrypoint-initdb.d/init-timescaledb.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U mhews -d nepal_mhews"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -24,8 +31,9 @@ services:
     image: redis:7-alpine
     container_name: nepal-mhews-redis
     restart: unless-stopped
+    profiles: ["full-stack"]   # unused by the app today (only a config field references it)
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   backend:
     build:
@@ -33,12 +41,13 @@ services:
       dockerfile: Dockerfile
     container_name: nepal-mhews-backend
     restart: unless-stopped
+    profiles: ["full-stack"]   # the systemd/tmux API already serves port 8000 on this host
     environment:
-      DATABASE_URL: postgresql+psycopg2://mhews:mhews_secret@db:5432/nepal_mhews
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-mhews}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-nepal_mhews}
       REDIS_URL: redis://redis:6379/0
       ENVIRONMENT: development
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -50,10 +59,11 @@ services:
   frontend:
     image: node:20-alpine
     container_name: nepal-mhews-frontend
+    profiles: ["full-stack"]
     working_dir: /app
     command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     environment:
       VITE_API_BASE_URL: http://localhost:8000/api/v1
     volumes:

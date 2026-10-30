@@ -1,0 +1,142 @@
+# mhews-api.service - Himalayan-MHEWS FastAPI/uvicorn API
+#
+# Install to: /etc/systemd/system/mhews-api.service   (needs root)
+# Replaces:   the bare `while true; do ... done` bash loop in tmux session
+#             'nepal-mhews-api', which does not survive a reboot.
+#
+# Measured on mqcomp9 (2026-10-30) before writing this unit:
+#   systemd 239 (RHEL 8.10)  -> Type=exec (v240+) is NOT available; Type=simple is used.
+#   venv python              -> 3.12.3, uvicorn 0.54.0, fastapi 0.159.1
+#   API worker RSS           -> 791 MB resident (single process)
+#   repo filesystem          -> nfs4 (mqcomp7:/data-mqs) -> RequiresMountsFor is mandatory
+#
+# WHY --reload IS NOT HERE
+# -----------------------
+# The tmux command line today is:
+#   .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+# --reload is a DEVELOPMENT flag and must never run in production:
+#   1. Measured: logs/api.log currently holds 314 reload/startup events. The live API
+#      restarts every time any file in the tree changes - including edits to
+#      tests/test_weather_grid_cache.py, which cannot affect the running service.
+#   2. Each restart discards app.main's warm-up work: the Tier A susceptibility model
+#      is retrained and the 555k-cell packed valley grid cache is rebuilt from scratch.
+#      At the moment this unit was written the worker had been alive 2m07s while its
+#      supervisor had been alive 1h19m - i.e. it had just been restarted again.
+#   3. --reload forks a reloader parent plus a worker child. Both were holding
+#      0.0.0.0:8000 (pids 852154 and 1327034). systemd then supervises the parent and
+#      cannot see a wedged child, so Restart=always would not actually restart a hang.
+#
+# HOST BINDING CHANGED ON PURPOSE
+# -------------------------------
+# Today uvicorn listens on 0.0.0.0:8000, i.e. the raw app is reachable from the whole
+# network with no TLS and no rate limit. This unit binds 127.0.0.1 and lets nginx
+# (deploy/nginx/mhews.conf) be the only public listener. If you install this unit
+# BEFORE nginx, the API will appear to "stop working" from other machines - that is
+# expected. See deploy/README.md for the drop-in that temporarily restores 0.0.0.0.
+
+[Unit]
+Description=Himalayan-MHEWS API (FastAPI/uvicorn)
+Documentation=file:///data-mqs/users/djena/avalanche_detector/nepal-mhews/deploy/README.md
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+# The code, the venv, the SQLite store and every data file live on the NFS mount
+# /data-mqs. Without this the unit starts before the mount is ready at boot and dies
+# in ExecStart with "No such file or directory".
+RequiresMountsFor=/data-mqs
+
+# An early-warning system must not be silently disabled by systemd's default start
+# rate limit (5 starts in 10s) after a dependency blip. Never give up.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+
+# Dedicated service identity. djena owns the venv and every data file on NFS, so this
+# is the account that can actually read and write them. To move to a separate 'mhews'
+# service account, see "Switching to a dedicated mhews user" in deploy/README.md -
+# it is a real option but it needs an ownership change on an NFS tree, so it is a
+# deliberate migration, not a one-line edit.
+User=djena
+Group=users
+
+WorkingDirectory=/data-mqs/users/djena/avalanche_detector/nepal-mhews/backend
+
+# --- environment -----------------------------------------------------------------
+Environment=PYTHONPATH=/data-mqs/users/djena/avalanche_detector/nepal-mhews/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# Shared 256-core box. An uncapped run previously took ~136 cores and disrupted other
+# users. app/main.py sets these with os.environ.setdefault() as a backstop, but that
+# runs AFTER the interpreter starts, so they are set here too - this is the one that
+# actually binds OpenMP/BLAS.
+Environment=OMP_NUM_THREADS=4
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=NUMEXPR_NUM_THREADS=4
+
+# Operator overrides only. Secrets stay in backend/.env, which the app already loads
+# itself via python-dotenv (app/core/config.py). Do NOT point systemd at backend/.env:
+# systemd's parser differs from dotenv's, and a failed unit prints its environment
+# into the journal, where API keys must never appear.
+# The leading '-' means "optional": the unit starts fine if the file is absent.
+EnvironmentFile=-/etc/mhews/mhews.env
+
+# --- the process -----------------------------------------------------------------
+# --workers 1 is deliberate: app/main.py trains the susceptibility model and builds the
+# 555k-cell packed grid cache in an in-process background thread at startup. Every
+# extra worker repeats that work and adds another ~791 MB RSS, and the workers would
+# not share the cache. Scale with nginx caching, not with uvicorn workers.
+# --proxy-headers + --forwarded-allow-ips make the app see the real client IP and
+# scheme from nginx instead of 127.0.0.1/http.
+ExecStart=/data-mqs/users/djena/avalanche_detector/nepal-mhews/backend/.venv/bin/python -m uvicorn app.main:app \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips 127.0.0.1 \
+    --timeout-keep-alive 75 \
+    --no-server-header \
+    --log-level info
+
+# --- restart policy --------------------------------------------------------------
+Restart=always
+RestartSec=3
+# uvicorn shuts down gracefully on SIGINT; SIGTERM is less clean for in-flight requests.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=30
+
+# --- logging ---------------------------------------------------------------------
+# journald, not logs/api.log. `journalctl -u mhews-api -f` replaces `tail -f`.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mhews-api
+
+# --- limits and hardening --------------------------------------------------------
+LimitNOFILE=65535
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# Deliberately NOT set, with reasons:
+#   ProtectHome=    - scientific libs (matplotlib, fontconfig, rasterio) write caches
+#                     under $HOME/.cache; hiding it causes obscure first-call failures.
+#   ProtectSystem=strict - would require ReadWritePaths for the whole NFS tree; 'full'
+#                     already blocks /usr, /boot and /etc writes, which is the point.
+#   SystemCallFilter= - too easy to break numpy/GDAL/rasterio syscalls silently.
+#   RestrictSUIDSGID / ProtectClock / ProtectHostname - systemd 242+/244+, not
+#                     available on this host's systemd 239.
+#
+# Optional guard rail. Measured steady-state RSS is 791 MB; 4G leaves headroom for the
+# grid rebuild. Left commented because an OOM kill of an early-warning API is worse
+# than a slow one - enable only after you have watched real memory use for a week.
+#MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

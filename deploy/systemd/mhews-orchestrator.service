@@ -1,0 +1,73 @@
+# mhews-orchestrator.service - Himalayan-MHEWS perpetual telemetry + physics loop
+#
+# Install to: /etc/systemd/system/mhews-orchestrator.service   (needs root)
+# Replaces:   the bare `while true; do ... sleep 10; done` bash loop in tmux session
+#             'nepal-mhews-perpetual', which does not survive a reboot.
+#
+# Verified on this host (mqcomp9, 2026-10-30) before writing this unit:
+#   systemd 239 (RHEL 8.10), python 3.12.3 in backend/.venv, repo on nfs4 mqcomp7:/data-mqs.
+#   The tmux loop runs from the REPO ROOT with PYTHONPATH=backend; this unit does the same.
+#
+# LOGGING - deliberately different from mhews-api.service
+# --------------------------------------------------------
+# The orchestrator's stdout IS its operational record: every cycle's ingest count, the
+# Open-Meteo quota line, the Rule 8.4 gate result. Several people and tools read
+# backend/logs/perpetual_engine.log directly, so this unit keeps appending to it.
+# systemd 239 has no `StandardOutput=append:` (that arrived in v240), and `file:` on 239
+# writes from offset 0 - it would overwrite the existing log. Hence the shell `exec`
+# redirect below, which appends exactly as the tmux loop does. Output does NOT also go
+# to journald; `tail -f backend/logs/perpetual_engine.log` remains the way to watch it.
+
+[Unit]
+Description=Himalayan-MHEWS perpetual orchestrator (telemetry, physics, alerts)
+Documentation=file:///data-mqs/users/djena/avalanche_detector/nepal-mhews/deploy/README.md
+After=network-online.target remote-fs.target
+Wants=network-online.target
+# Code, venv, SQLite store and data all live on the NFS mount.
+RequiresMountsFor=/data-mqs
+# Never give up restarting an early-warning loop because of a burst of failures.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=djena
+Group=users
+WorkingDirectory=/data-mqs/users/djena/avalanche_detector/nepal-mhews
+
+Environment=PYTHONPATH=/data-mqs/users/djena/avalanche_detector/nepal-mhews/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Shared 256-core host: an uncapped run once took ~136 cores. Set here, before the
+# interpreter starts, so OpenMP/BLAS actually bind to them.
+Environment=OMP_NUM_THREADS=4
+Environment=OPENBLAS_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=NUMEXPR_NUM_THREADS=4
+# Operator overrides only (e.g. DATABASE_URL after the TimescaleDB cutover). Secrets stay
+# in backend/.env, which the app loads itself. Optional file: the leading '-' allows absence.
+EnvironmentFile=-/etc/mhews/mhews.env
+
+ExecStart=/bin/bash -c 'echo "=== Starting Perpetual Orchestrator (systemd): $(date -u) ===" >> /data-mqs/users/djena/avalanche_detector/nepal-mhews/backend/logs/perpetual_engine.log; exec /data-mqs/users/djena/avalanche_detector/nepal-mhews/backend/.venv/bin/python -u /data-mqs/users/djena/avalanche_detector/nepal-mhews/backend/app/engine/perpetual_orchestrator.py >> /data-mqs/users/djena/avalanche_detector/nepal-mhews/backend/logs/perpetual_engine.log 2>&1'
+
+# Same back-off as the tmux loop it replaces.
+Restart=always
+RestartSec=10
+# A cycle writes to SQLite inside transactions, so an interrupted write rolls back rather
+# than leaving a half-row. 60 s lets a sleeping or finishing cycle exit cleanly.
+TimeoutStopSec=60
+
+LimitNOFILE=65535
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+# Not set, for the same reasons given in mhews-api.service: ProtectHome (scientific libs
+# cache under $HOME), ProtectSystem=strict (whole NFS tree would need ReadWritePaths),
+# SystemCallFilter (numpy/GDAL), and options newer than this host's systemd 239.
+
+[Install]
+WantedBy=multi-user.target
