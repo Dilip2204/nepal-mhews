@@ -14,7 +14,9 @@ This script replaces that with measurements, cached once:
     Copernicus DEM GLO-30  ->  elevation, slope, aspect, profile curvature, local relief
     SoilGrids v2.0 (ISRIC) ->  clay, sand, coarse fragments, bulk density (30-200 cm)
     OpenStreetMap          ->  nearest road + class, river, settlement, dam/plant
-    GEM Global Active Faults -> distance to the nearest mapped active fault trace
+    Merged fault layer     ->  distance to the nearest mapped trace, on the ellipsoid
+                               (app/ingestion/fault_traces.py: GEM, HimaTibetMap and
+                               the MBT/MCT of Whipple et al. 2024)
 
 Scope
 -----
@@ -34,13 +36,20 @@ category, and that is the correct answer for a glacier.
 
 Usage
 -----
-    python scripts/build_valley_grid.py --pbf nepal-latest.osm.pbf \\
-                                        --faults gem_faults.geojson
+    python scripts/build_valley_grid.py --pbf nepal-latest.osm.pbf
+
+``--faults`` defaults to the merged layer. GEM alone lacks the Main Boundary and Main
+Central Thrusts, and pointing the build at it puts back the gap that left the fault
+term inert in whole corridors (see scripts/backfill_grid_fault_distance.py).
+
+Measured vegetation is not part of a build: after a rebuild, run
+scripts/backfill_vegetation_measured.py (--grid-stage, then --apply-grid).
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -57,12 +66,14 @@ os.environ.setdefault("VSI_CACHE", "TRUE")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.engine import valley_grid_terrain as vgt  # noqa: E402
+from app.ingestion import fault_traces as ft  # noqa: E402
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--pbf", required=True, help="Geofabrik nepal-latest.osm.pbf")
-    ap.add_argument("--faults", required=True, help="GEM active faults GeoJSON")
+    ap.add_argument("--faults", default=str(ft.MERGED_PATH),
+                    help="fault trace layer (default: the merged layer from fault_traces.py)")
     ap.add_argument("--corridors", default=None,
                     help="comma-separated subset (default: all)")
     ap.add_argument("--min-slope", type=float, default=vgt.MIN_SLOPE_DEG)
@@ -97,7 +108,9 @@ def main() -> int:
         print(f"  soil     {n:7d} field fills  {time.time()-t0:6.1f}s", flush=True)
 
         t0 = time.time()
-        vgt.attach_fault_distance(cells, args.faults)
+        near = ft.nearest_trace([c.lon for c in cells], [c.lat for c in cells], Path(args.faults))
+        for c, d in zip(cells, near["distance_km"]):
+            c.fault_distance_km = round(float(d), 3) if math.isfinite(d) else None
         print(f"  faults            attached    {time.time()-t0:6.1f}s", flush=True)
 
         t0 = time.time()

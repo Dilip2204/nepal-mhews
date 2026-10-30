@@ -257,3 +257,74 @@ def test_enriching_the_layer_can_only_shorten_the_distance_to_a_trace(tmp_path, 
 
     for lat, lon in [(27.5, 84.2), (28.2, 85.5), (29.5, 85.55), (27.0, 86.0)]:
         assert nearest_km(enriched, lat, lon) <= nearest_km(base, lat, lon) + 1e-12
+
+
+# ---------------------------------------------------------------------------
+# Measuring distance against the layer.
+# ---------------------------------------------------------------------------
+
+# A meridian trace at 81.5E, 5.5 degrees west of UTM 45N's central meridian - Karnali's
+# longitude. Densified so the straight segments between vertices follow the meridian.
+MERIDIAN_815 = [[81.5, 28.4 + i * 0.01] for i in range(21)]
+
+
+def _layer_file(tmp_path, *features):
+    path = tmp_path / "layer.geojson"
+    path.write_text(json.dumps({"type": "FeatureCollection", "properties": {},
+                                "features": list(features)}), encoding="utf-8")
+    return path
+
+
+def test_nearest_trace_measures_on_the_ellipsoid_not_the_utm_plane(tmp_path):
+    """Planar UTM distance is long by the scale factor, and that factor is largest in the
+    west: there it read a slope as ~30 m farther from its fault than it is."""
+    pytest.importorskip("pyproj")
+    pytest.importorskip("shapely")
+    from pyproj import Geod, Transformer
+    from shapely.geometry import LineString, Point
+
+    path = _layer_file(tmp_path, _line(MERIDIAN_815, fault_name="Test Thrust",
+                                       structure_class=ft.THRUST_SYSTEM))
+    near = ft.nearest_trace([81.6], [28.5], path)
+    truth_km = Geod(ellps="WGS84").inv(81.6, 28.5, 81.5, 28.5)[2] / 1000.0
+    assert near["distance_km"][0] == pytest.approx(truth_km, abs=0.002)
+    assert near["name"][0] == "Test Thrust"
+    assert near["structure_class"][0] == ft.THRUST_SYSTEM
+
+    tr = Transformer.from_crs("EPSG:4326", "EPSG:32645", always_xy=True)
+    line = LineString([tr.transform(lon, lat) for lon, lat in MERIDIAN_815])
+    planar_km = Point(tr.transform(81.6, 28.5)).distance(line) / 1000.0
+    assert planar_km - truth_km > 0.020, "the planar error this replaced has vanished?"
+
+
+def test_a_coordinate_that_cannot_be_measured_gets_no_distance(tmp_path):
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("shapely")
+    path = _layer_file(tmp_path, _line(MERIDIAN_815, fault_name="Test Thrust"))
+    near = ft.nearest_trace([81.6, float("nan")], [28.5, 28.5], path)
+    assert np.isfinite(near["distance_km"][0])
+    assert np.isnan(near["distance_km"][1]) and near["name"][1] is None
+
+
+def test_a_rewritten_layer_is_measured_afresh(tmp_path):
+    """The index is cached per process; a rebuilt layer must not be read from the cache."""
+    pytest.importorskip("shapely")
+    path = _layer_file(tmp_path, _line(MERIDIAN_815, fault_name="Old"))
+    before = ft.nearest_trace([81.6], [28.5], path)["distance_km"][0]
+    _layer_file(tmp_path, _line(MERIDIAN_815, fault_name="Old"),
+                _line([[81.58, 28.4], [81.58, 28.6]], fault_name="New"))
+    after = ft.nearest_trace([81.6], [28.5], path)
+    assert after["name"][0] == "New" and after["distance_km"][0] < before
+
+
+def test_sites_grid_and_builder_measure_with_the_same_function():
+    """A site and the grid cell containing it must get the same number, so no script
+    may keep a private projection of its own."""
+    from pathlib import Path
+
+    scripts = Path(__file__).resolve().parent.parent / "scripts"
+    for name in ("backfill_fault_distance.py", "backfill_grid_fault_distance.py",
+                 "build_valley_grid.py"):
+        src = (scripts / name).read_text(encoding="utf-8")
+        assert "ft.nearest_trace(" in src, name
+        assert "EPSG:32645" not in src, f"{name} measures in a projection of its own"

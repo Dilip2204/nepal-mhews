@@ -63,19 +63,35 @@ def load_sites_of_interest(force_rebuild: bool = False) -> List[SiteInfo]:
     seen_coords = set()
 
     # 1. 10 Primary Monitored Observation Stations
+    #
+    # Fault distance is not in this table: it was typed in, and was wrong by up to 18.7
+    # km in both directions (langtang_lirung 3.8 km against a measured 17.1, thulagi_dona
+    # 9.1 against 2.3). It is measured below from the merged trace layer, by the function
+    # the CSV sites and the valley grid use.
+    #
+    # Elevation, slope, curvature and relief here are still typed values. Checked on
+    # 2026-10-30 against the Copernicus DEM grid cell containing the station, all five
+    # stations that have one are steeper here than measured (langtang_lirung 46 deg
+    # against 33.7, philim_gorge 41 against 32.6, melamchi_pemdan 39 against 24.4). Not
+    # yet replaced.
     STATIONS_SEED = [
-        ("langtang_lirung", "Langtang Lirung & Kyangjin Radar", "rock_ice_avalanche", 28.232, 85.518, 5680.0, 46.0, -0.62, 640.0, 3.8, "langtang"),
-        ("shalbachum_lake", "Shalbachum Glacial Lake (Rasuwa)", "glof", 28.258, 85.582, 5380.0, 43.0, -0.48, 480.0, 5.2, "langtang"),
-        ("melamchi_pemdan", "Melamchi / Pemdan Moraine Gorge", "rainfall_landslide", 28.034, 85.562, 4580.0, 39.0, -0.75, 420.0, 6.4, "langtang"),
-        ("birendra_tal", "Birendra Tal & Manaslu Icefall", "glof", 28.596, 84.636, 4620.0, 39.0, -0.58, 510.0, 7.2, "budhi_gandaki"),
-        ("thulagi_dona", "Thulagi (Dona) Glacial Lake", "glof", 28.538, 84.485, 5120.0, 45.0, -0.52, 490.0, 9.1, "budhi_gandaki"),
-        ("philim_gorge", "Budhi Gandaki Philim Gorge Choke Point", "rainfall_landslide", 28.315, 84.725, 2650.0, 41.0, -0.65, 380.0, 4.5, "budhi_gandaki"),
-        ("seti_annapurna", "Seti Gorge / Annapurna IV Sabche Cirque", "rock_ice_avalanche", 28.612, 84.085, 5420.0, 48.0, -0.68, 720.0, 8.5, "budhi_gandaki"),
-        ("tsho_rolpa", "Tsho Rolpa Glacial Lake (Rolwaling)", "glof", 27.862, 86.476, 5190.0, 44.0, -0.55, 460.0, 12.4, "langtang"),
-        ("imja_dig_tsho", "Imja Tsho & Dig Tsho (Everest)", "glof", 27.901, 86.936, 5540.0, 47.0, -0.59, 580.0, 14.2, "langtang"),
-        ("lower_barun", "Lower Barun Glacial Lake (Sankhuwasabha)", "glof", 27.798, 87.092, 4890.0, 44.0, -0.60, 450.0, 10.5, "langtang"),
+        ("langtang_lirung", "Langtang Lirung & Kyangjin Radar", "rock_ice_avalanche", 28.232, 85.518, 5680.0, 46.0, -0.62, 640.0, "langtang"),
+        ("shalbachum_lake", "Shalbachum Glacial Lake (Rasuwa)", "glof", 28.258, 85.582, 5380.0, 43.0, -0.48, 480.0, "langtang"),
+        ("melamchi_pemdan", "Melamchi / Pemdan Moraine Gorge", "rainfall_landslide", 28.034, 85.562, 4580.0, 39.0, -0.75, 420.0, "langtang"),
+        ("birendra_tal", "Birendra Tal & Manaslu Icefall", "glof", 28.596, 84.636, 4620.0, 39.0, -0.58, 510.0, "budhi_gandaki"),
+        ("thulagi_dona", "Thulagi (Dona) Glacial Lake", "glof", 28.538, 84.485, 5120.0, 45.0, -0.52, 490.0, "budhi_gandaki"),
+        ("philim_gorge", "Budhi Gandaki Philim Gorge Choke Point", "rainfall_landslide", 28.315, 84.725, 2650.0, 41.0, -0.65, 380.0, "budhi_gandaki"),
+        ("seti_annapurna", "Seti Gorge / Annapurna IV Sabche Cirque", "rock_ice_avalanche", 28.612, 84.085, 5420.0, 48.0, -0.68, 720.0, "budhi_gandaki"),
+        ("tsho_rolpa", "Tsho Rolpa Glacial Lake (Rolwaling)", "glof", 27.862, 86.476, 5190.0, 44.0, -0.55, 460.0, "langtang"),
+        ("imja_dig_tsho", "Imja Tsho & Dig Tsho (Everest)", "glof", 27.901, 86.936, 5540.0, 47.0, -0.59, 580.0, "langtang"),
+        ("lower_barun", "Lower Barun Glacial Lake (Sankhuwasabha)", "glof", 27.798, 87.092, 4890.0, 44.0, -0.60, 450.0, "langtang"),
     ]
-    for sid, name, htype, lat, lon, elev, slp, curv, rel, flt, basin in STATIONS_SEED:
+    from app.ingestion.fault_traces import nearest_trace
+
+    seed_fault_km = nearest_trace([t[4] for t in STATIONS_SEED],
+                                  [t[3] for t in STATIONS_SEED])["distance_km"]
+    for (sid, name, htype, lat, lon, elev, slp, curv, rel, basin), flt in zip(STATIONS_SEED,
+                                                                            seed_fault_km):
         coord_key = (round(lat, 3), round(lon, 3))
         seen_coords.add(coord_key)
         sites.append(SiteInfo(
@@ -88,7 +104,7 @@ def load_sites_of_interest(force_rebuild: bool = False) -> List[SiteInfo]:
             slope_deg=slp,
             profile_curvature=curv,
             local_relief_m=rel,
-            fault_distance_km=flt,
+            fault_distance_km=round(float(flt), 2),
             basin_id=basin,
         ))
 

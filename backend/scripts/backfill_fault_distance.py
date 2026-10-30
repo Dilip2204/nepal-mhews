@@ -33,10 +33,14 @@ supplies both, and the median site distance drops from 32.5 km to 9.3 km.
 
 What is measured and what is judged
 -----------------------------------
-The DISTANCE is measured, in UTM 45N, against published trace geometry. Which published
-trace a fault's identity comes from is recorded per trace in the layer, including the
-caveat that the Whipple shapefiles name a fault only by filename. Nothing here invents
-a value: a coordinate with no trace within the layer's window gets no number at all.
+The DISTANCE is measured on the WGS84 ellipsoid against published trace geometry, by
+``fault_traces.nearest_trace`` - the function the grid backfill uses, so a site and the
+grid cell containing it get the same number. Until 2026-10-30 it was measured in the
+UTM 45N plane, whose scale factor grows west of the 87E central meridian: sites at
+80-82E sat a median 0.37%, at most 160 m, too far from their fault, and east of 84E the
+difference was nil. Which published trace a fault's identity comes from is recorded per
+trace in the layer, including the caveat that the Whipple shapefiles name a fault only
+by filename. Nothing here invents a value.
 """
 
 from __future__ import annotations
@@ -68,35 +72,6 @@ TARGETS = (
 BACKUP_SUFFIX = "fault_backfill"
 
 
-def build_index():
-    """Project the merged layer into UTM 45N and index it for nearest-trace queries."""
-    from pyproj import Transformer
-    from shapely.geometry import LineString
-    from shapely.strtree import STRtree
-
-    from app.ingestion import fault_traces as ft
-
-    if not ft.MERGED_PATH.exists():
-        raise SystemExit(
-            f"{ft.MERGED_PATH} not found - run fault_traces.write_nepal_fault_layer() first"
-        )
-    layer = json.loads(ft.MERGED_PATH.read_text(encoding="utf-8"))
-    tr = Transformer.from_crs("EPSG:4326", "EPSG:32645", always_xy=True)
-
-    geoms, meta = [], []
-    for feat in layer["features"]:
-        props = feat["properties"]
-        for part in ft._line_parts(feat["geometry"]):
-            if len(part) < 2:
-                continue
-            xs, ys = tr.transform([p[0] for p in part], [p[1] for p in part])
-            geoms.append(LineString(list(zip(xs, ys))))
-            meta.append(props)
-    if not geoms:
-        raise SystemExit("merged fault layer contains no line geometry")
-    return tr, STRtree(geoms), geoms, meta, layer["properties"]
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -106,12 +81,16 @@ def main() -> int:
 
     import numpy as np
     import pandas as pd
-    from shapely.geometry import Point
 
-    tr, tree, geoms, meta, layer_props = build_index()
-    print(f"layer: {layer_props['feature_count']} features, "
-          f"{len(geoms)} line parts; expected faults {layer_props.get('expected_faults')}",
-          flush=True)
+    from app.ingestion import fault_traces as ft
+
+    if not ft.MERGED_PATH.exists():
+        raise SystemExit(
+            f"{ft.MERGED_PATH} not found - run fault_traces.write_nepal_fault_layer() first"
+        )
+    layer_props = json.loads(ft.MERGED_PATH.read_text(encoding="utf-8"))["properties"]
+    print(f"layer: {layer_props['feature_count']} features; "
+          f"expected faults {layer_props.get('expected_faults')}", flush=True)
     if layer_props.get("known_absent"):
         print(f"  [warn] still absent from the layer: {layer_props['known_absent']}",
               flush=True)
@@ -123,17 +102,18 @@ def main() -> int:
         if not path.exists():
             print(f"[skip] {path.name} not present", flush=True)
             continue
-        df = pd.read_csv(path)
+        # round_trip parsing, so every column this does not touch is written back
+        # byte for byte; the default parser drifts some floats by one ULP.
+        df = pd.read_csv(path, float_precision="round_trip")
         if "fault_distance_km" not in df.columns:
             print(f"[skip] {path.name} has no fault_distance_km column", flush=True)
             continue
 
-        xs, ys = tr.transform(df["longitude"].tolist(), df["latitude"].tolist())
-        pts = [Point(a, b) for a, b in zip(xs, ys)]
-        idx = tree.nearest(pts)
-        measured = np.array([pts[i].distance(geoms[j]) for i, j in enumerate(idx)]) / 1000.0
-        nearest_name = [meta[j].get("fault_name") or "<unnamed>" for j in idx]
-        nearest_class = [meta[j].get("structure_class") for j in idx]
+        near = ft.nearest_trace(df["longitude"].to_numpy(dtype=float),
+                                df["latitude"].to_numpy(dtype=float))
+        measured = near["distance_km"]
+        nearest_name = near["name"].tolist()
+        nearest_class = near["structure_class"].tolist()
 
         stored = df["fault_distance_km"].to_numpy(dtype=float)
         err = np.abs(stored - measured)

@@ -561,3 +561,89 @@ def filter_by_class(layer: Dict[str, Any], classes: Iterable[str]) -> Dict[str, 
                            "filtered_to": sorted(wanted),
                            "feature_count": len(feats)},
             "features": feats}
+
+
+# ---------------------------------------------------------------------------
+# Measuring against the layer. One implementation for the sites, the grid backfill and
+# the grid builder, so a site and the grid cell containing it get the same number. The
+# heavy imports stay inside the functions so the merge above still runs anywhere.
+# ---------------------------------------------------------------------------
+
+#: How every fault_distance_km in the system is measured.
+DISTANCE_METHOD = ("nearest trace and its foot point found in UTM 45N (EPSG:32645); "
+                   "distance measured on the WGS84 ellipsoid from the coordinate to that foot")
+
+_INDEX: Dict[str, Any] = {}
+
+
+def _trace_index(path: Path) -> Dict[str, Any]:
+    """A UTM 45N STRtree over the layer's line parts, rebuilt only when the file changes."""
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if _INDEX.get("key") == key:
+        return _INDEX
+    import numpy as np
+    from pyproj import Transformer
+    from shapely.geometry import LineString
+    from shapely.strtree import STRtree
+
+    layer = json.loads(path.read_text(encoding="utf-8"))
+    fwd = Transformer.from_crs("EPSG:4326", "EPSG:32645", always_xy=True)
+    geoms, names, classes = [], [], []
+    for feat in layer.get("features", []):
+        props = feat.get("properties") or {}
+        for part in _line_parts(feat.get("geometry")):
+            if len(part) < 2:
+                continue
+            xs, ys = fwd.transform([p[0] for p in part], [p[1] for p in part])
+            geoms.append(LineString(list(zip(xs, ys))))
+            names.append(props.get("fault_name") or "<unnamed>")
+            classes.append(props.get("structure_class") or UNCLASSIFIED)
+    if not geoms:
+        raise ValueError(f"{path} contains no line geometry")
+    _INDEX.clear()
+    _INDEX.update(key=key, fwd=fwd,
+                  inv=Transformer.from_crs("EPSG:32645", "EPSG:4326", always_xy=True),
+                  tree=STRtree(geoms), geoms=np.array(geoms, dtype=object),
+                  names=np.array(names, dtype=object), classes=np.array(classes, dtype=object),
+                  properties=layer.get("properties", {}))
+    return _INDEX
+
+
+def nearest_trace(lons: Sequence[float], lats: Sequence[float],
+                  path: Path = MERGED_PATH) -> Dict[str, Any]:
+    """Distance in km from each coordinate to the nearest trace in the layer.
+
+    The nearest trace and the foot point on it are found in UTM 45N, which is conformal,
+    so the foot lands where it should. The distance itself is measured on the ellipsoid.
+    Measured in the projected plane instead, it carries UTM's scale factor, which grows
+    away from the 87E central meridian: in Karnali (81.5-82.8E) planar distances came out
+    0.17-0.32% long, up to 70 m, and always long - the direction that weakens the
+    fault-damage term.
+
+    Returns ``distance_km``, ``name`` and ``structure_class`` aligned with the input, and
+    the layer's ``properties``. A non-finite coordinate gets NaN and no trace.
+    """
+    import numpy as np
+    from pyproj import Geod
+    from shapely import get_coordinates, points, shortest_line
+
+    ix = _trace_index(Path(path))
+    lons = np.asarray(lons, dtype=np.float64).ravel()
+    lats = np.asarray(lats, dtype=np.float64).ravel()
+    dist = np.full(lons.size, np.nan)
+    name = np.full(lons.size, None, dtype=object)
+    cls = np.full(lons.size, None, dtype=object)
+    ok = np.isfinite(lons) & np.isfinite(lats)
+    if ok.any():
+        x, y = ix["fwd"].transform(lons[ok], lats[ok])
+        pts = points(x, y)
+        j = ix["tree"].nearest(pts)
+        # shortest_line runs from the point to the trace: its second vertex is the foot.
+        foot = get_coordinates(shortest_line(pts, ix["geoms"][j])).reshape(-1, 2, 2)[:, 1]
+        flon, flat = ix["inv"].transform(foot[:, 0], foot[:, 1])
+        dist[ok] = Geod(ellps="WGS84").inv(lons[ok], lats[ok], flon, flat)[2] / 1000.0
+        name[ok] = ix["names"][j]
+        cls[ok] = ix["classes"][j]
+    return {"distance_km": dist, "name": name, "structure_class": cls,
+            "properties": ix["properties"]}
