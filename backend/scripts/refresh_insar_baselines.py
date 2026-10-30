@@ -216,9 +216,12 @@ def main() -> int:
                 net["lat"], net["lon"], site_id=net.get("site_id", "site"),
                 direction=plan_direction,
             )
+            # submit_network() reports its counts as new_pairs / pairs_total; reading other
+            # keys printed "submitted=0 total_pairs=90" while 13 pairs were in fact submitted.
             print(f"  {label}: {res.get('status')} "
-                  f"submitted={res.get('submitted', 0)} "
-                  f"total_pairs={res.get('total_pairs', len(net.get('pairs', [])))}", flush=True)
+                  f"submitted={res.get('new_pairs', res.get('submitted', 0))} "
+                  f"total_pairs={res.get('pairs_total', res.get('total_pairs', len(net.get('pairs', []))))}",
+                  flush=True)
 
     if args.network:
         try:
