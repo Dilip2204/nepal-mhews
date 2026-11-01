@@ -19,15 +19,21 @@ Applied to all 590,611 cells on 2026-10-30:
     sun_koshi                  76,295     61.3 -> 12.5 km           0% -> 58%
 
 Distances come from ``fault_traces.nearest_trace``, the function the site backfill uses,
-so a site and the grid cell containing it get the same number.
+so sites and cells are measured the same way. They are not measured at the same point:
+of the 135 sites that fall inside a grid cell, site and cell differ by a median 56 m and
+at most 164 m, which is the site's offset from the cell centre (at most 169 m).
 
 Adding traces shortens a distance only where a new trace becomes the nearest. Where the
 nearest trace is unchanged, the value moves by the difference in how it is measured: the
 old grid scaled degrees by 111,320 m, which is -0.09% to +0.16% off the ellipsoid, and
 this measures on the ellipsoid. Against the original values, 3,505 of the 590,611 cells
-came out longer, by at most 15 m. The run prints, per corridor, how many cells lengthened
-and the largest lengthening; a trace lost from the layer would show there as kilometres,
-not metres.
+came out longer by more than the 1 m the values are stored to, by at most 15 m, nearly
+all of them in Kali Gandaki and Karnali. On 25 lengthened Karnali cells checked by brute
+force against densified trace vertices on the WGS84 ellipsoid, the new values match and
+the old ones ran about 0.08% short, so the lengthening corrects an under-measurement
+rather than dropping a trace. The run prints, per corridor, how many cells lengthened and
+the largest lengthening; a trace lost from the layer would show there as kilometres, not
+metres.
 
     python scripts/backfill_grid_fault_distance.py --dir <directory of corridor .npz>
 

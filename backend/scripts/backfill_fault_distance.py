@@ -34,11 +34,12 @@ supplies both, and the median site distance drops from 32.5 km to 9.3 km.
 What is measured and what is judged
 -----------------------------------
 The DISTANCE is measured on the WGS84 ellipsoid against published trace geometry, by
-``fault_traces.nearest_trace`` - the function the grid backfill uses, so a site and the
-grid cell containing it get the same number. Until 2026-10-30 it was measured in the
-UTM 45N plane, whose scale factor grows west of the 87E central meridian: sites at
-80-82E sat a median 0.37%, at most 160 m, too far from their fault, and east of 84E the
-difference was nil. Which published trace a fault's identity comes from is recorded per
+``fault_traces.nearest_trace`` - the function the grid backfill uses, so sites and grid
+cells are measured the same way, each at its own coordinate; a site and the cell
+containing it differ by up to the site's offset from the cell centre. Until 2026-10-30
+it was measured in the UTM 45N plane, whose scale factor grows west of the 87E central
+meridian: sites at 80-82E sat a median 0.37%, at most 160 m, too far from their fault,
+and east of 84E the difference was nil. Which published trace a fault's identity comes from is recorded per
 trace in the layer, including the caveat that the Whipple shapefiles name a fault only
 by filename. Nothing here invents a value.
 """
