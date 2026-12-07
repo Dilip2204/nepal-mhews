@@ -30,6 +30,10 @@ ORANGE/RED *hazard* alerts, so anything sent from here is tagged
 ``event=SYSTEM_HEARTBEAT_FAILURE`` / ``alert_level=SYSTEM``: an engine outage is an
 operations failure, never a hazard level. Only the physics engine sets hazard levels.
 
+When a check passes after a failed one, the same channels get a RECOVERED message
+(``event=SYSTEM_HEARTBEAT_RECOVERED``) naming when the first failed check ran, so a
+failure email is never left without its all-clear. This needs the state file.
+
 Outbound delivery honours ``settings.alerts_enabled`` so this script cannot start
 messaging people the operator has deliberately muted; ``--force-notify`` overrides
 that for the dead-engine case. The watchdog's non-zero exit (and the resulting cron
@@ -138,7 +142,13 @@ def _try_generic_entry_point(notifier: Any, subject: str, body: str, severity: s
     return None
 
 
-def _try_configured_channels(notifier: Any, subject: str, body: str) -> Optional[str]:
+def _try_configured_channels(
+    notifier: Any,
+    subject: str,
+    body: str,
+    event: str = "SYSTEM_HEARTBEAT_FAILURE",
+    site_name: str = "MHEWS Perpetual Orchestrator",
+) -> Optional[str]:
     """Reuse the alerting module's configured transports for a SYSTEM-level message.
 
     ``_configured_channels`` is private to that module, so this is strictly
@@ -158,10 +168,11 @@ def _try_configured_channels(notifier: Any, subject: str, body: str) -> Optional
         return None
 
     payload = {
-        "event": "SYSTEM_HEARTBEAT_FAILURE",
+        "event": event,
         "alert_level": "SYSTEM",  # not a hazard level; the physics engine owns those
         "site_id": "perpetual_engine",
-        "site_name": "MHEWS Perpetual Orchestrator",
+        # the email subject is built from this name, so it is what tells failure and recovery apart
+        "site_name": site_name,
         "subject": subject,
         "text": f"{subject}\n\n{body}",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -185,6 +196,8 @@ def dispatch_notification(
     body: str,
     severity: str = "CRITICAL",
     force: bool = False,
+    event: str = "SYSTEM_HEARTBEAT_FAILURE",
+    site_name: str = "MHEWS Perpetual Orchestrator",
 ) -> str:
     """Best-effort hand-off to the alerting module; stderr is the guaranteed floor.
 
@@ -216,7 +229,7 @@ def dispatch_notification(
 
     channel = _try_generic_entry_point(notifier, subject, body, severity)
     if channel is None:
-        channel = _try_configured_channels(notifier, subject, body)
+        channel = _try_configured_channels(notifier, subject, body, event=event, site_name=site_name)
     if channel is not None:
         return channel
 
@@ -360,6 +373,9 @@ def format_report(result: Dict[str, Any]) -> str:
         lines.append(f"  optimizer   : generation {result['optimizer_generation']}")
     if result.get("cadence"):
         lines.append(f"  cadence     : {result['cadence']}")
+    if result.get("recovered"):
+        since = result.get("recovered_unhealthy_since_utc") or "unknown (state file predates this field)"
+        lines.append(f"  RECOVERED   : healthy again; first failed check was at {since}")
     for warning in result.get("warnings", []):
         lines.append(f"  WARNING     : {warning}")
     for problem in result.get("problems", []):
@@ -401,16 +417,42 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     result = evaluate_heartbeat(status_file, max_age_sec, state)
 
-    if not args.no_state and isinstance(result.get("cycle_count"), int):
-        save_state(
-            args.state_file,
-            {
-                "cycle_count": result["cycle_count"],
-                "checked_at": _now(),
-                "checked_utc": result["checked_utc"],
-                "healthy": result["healthy"],
-            },
-        )
+    # Failure -> healthy transition. Only a previous run that recorded healthy=False counts,
+    # so an empty or missing state file (first run, --no-state) never announces a recovery.
+    prev_healthy = state.get("healthy") if state else None
+    prev_since = state.get("unhealthy_since_utc") if state else None
+    if result["healthy"]:
+        unhealthy_since = None
+        if prev_healthy is False:
+            result["recovered"] = True
+            result["recovered_unhealthy_since_utc"] = prev_since
+    else:
+        unhealthy_since = prev_since if (prev_healthy is False and prev_since) else result["checked_utc"]
+
+    if not args.no_state:
+        if isinstance(result.get("cycle_count"), int):
+            save_state(
+                args.state_file,
+                {
+                    "cycle_count": result["cycle_count"],
+                    "checked_at": _now(),
+                    "checked_utc": result["checked_utc"],
+                    "healthy": result["healthy"],
+                    "unhealthy_since_utc": unhealthy_since,
+                },
+            )
+        elif not result["healthy"]:
+            # Status file missing or unreadable: there is no cycle to remember, but the failure
+            # must be, or its recovery would go unannounced. Without cycle_count the stall check
+            # is skipped on the next run rather than comparing against a stale cycle.
+            save_state(
+                args.state_file,
+                {
+                    "checked_utc": result["checked_utc"],
+                    "healthy": False,
+                    "unhealthy_since_utc": unhealthy_since,
+                },
+            )
 
     report = format_report(result)
     exit_code = int(result["exit_code"])
@@ -421,6 +463,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             body=report,
             severity="CRITICAL",
             force=bool(args.force_notify),
+        )
+    elif result.get("recovered") and not args.no_notify:
+        result["notification_channel"] = dispatch_notification(
+            subject="MHEWS perpetual engine heartbeat RECOVERED",
+            body=report,
+            severity="INFO",
+            force=bool(args.force_notify),
+            event="SYSTEM_HEARTBEAT_RECOVERED",
+            site_name="MHEWS Perpetual Orchestrator, heartbeat RECOVERED",
         )
 
     if args.json:
