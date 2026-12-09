@@ -201,6 +201,21 @@ nepal-mhews/
 - **Rule:** ALWAYS set `OMP_NUM_THREADS=4`, `OPENBLAS_NUM_THREADS=4`, `MKL_NUM_THREADS=4`, `NUMEXPR_NUM_THREADS=4` and pass `n_jobs=4` / `nthread=4` to XGBoost/scikit-learn/PyTorch **before** running any model training or heavy vectorized computation.
 - **Reason:** This host is a shared 256-core server; unconstrained `XGBClassifier.fit()` spawns ~136 threads and stalls due to OpenMP/BLAS nested-parallelism oversubscription.
 
+### 8.1a Mandatory Shared-Server Memory Caps (`2 TB Host`, owner's instruction 2026-12-09)
+- **Rule:** start EVERY research, replay, backfill, harvest or training job through `backend/scripts/run_capped.sh [--gb N] -- <command>`. The default cap is 32 GB per process; N > 128 needs `--force` and a stated reason in your HANDOFF entry.
+  - The cap is per process: N parallel processes may use N × cap. Keep your concurrent jobs under 256 GB in total.
+  - Never run the live engine or API under it.
+- **What it enforces:**
+  - A per-process `RLIMIT_DATA`, inherited by children, which the job cannot raise. Past the cap the job gets `MemoryError` and nothing else is touched.
+  - `oom_score_adj=1000`, so the kernel kills the job first.
+  - A refusal to start when host `MemAvailable` is below the cap plus a 10 % reserve.
+  - The 8.1 thread caps.
+- **Not a cap here:** `systemd-run --user -p MemoryMax=`. The host is on cgroup v1 without delegation; a 1 GB "limit" let a test write 2 GB.
+- **Reason (2026-12-08):** six IMERG replay processes held about 200 GB each and filled the 2 TB host from about 19:00 to 22:05Z.
+  - The kernel OOM-killed six simulation jobs of another user.
+  - The live engine got a `MemoryError` while starting a thread in its seismic feed check and froze for 11.7 h, until a restart at 09:46Z on 12-09.
+  - Also check a job's memory on a small slice before a full run. The npz trap was `z["key"][i]` in a loop, which decompresses the whole array on every access.
+
 ### 8.1b Offline AI Second Opinion (Local Ollama)
 - Code: `backend/app/ml/ollama_evaluator.py`; endpoints `GET /api/v1/ollama/status`, `POST /api/v1/alerts/evaluate-ollama`; dashboard panel "Offline AI Second Opinion".
 - Config: `OLLAMA_URL` (default `http://127.0.0.1:11434`), `OLLAMA_MODEL` (default `llama3.1:8b`); see `backend/.env.example`. Launch with `backend/scripts/run_with_ollama.sh`.
